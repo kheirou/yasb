@@ -140,6 +140,8 @@ class SystemTrayManager(QSystemTrayIcon):
             if os.path.exists(THEME_EXE_PATH):
                 add_item(hmenu, "Get Themes", lambda: shell_open(THEME_EXE_PATH))
             add_item(hmenu, "Reload YASB", self._reload_application)
+            any_arranging = any(bar.arranging for bar in self._bar_manager.bars)
+            add_item(hmenu, "Done Arranging" if any_arranging else "Arrange Widgets", self._toggle_arrange)
             add_sep(hmenu)
 
             if self.komorebi_enabled and self.is_wm_installed("komorebi"):
@@ -242,6 +244,11 @@ class SystemTrayManager(QSystemTrayIcon):
 
     def _reload_application(self):
         reload_application("Reloading Application from tray...")
+
+    def _toggle_arrange(self) -> None:
+        target = not any(bar.arranging for bar in self._bar_manager.bars)
+        for bar in self._bar_manager.bars:
+            bar.set_arranging(target)
 
     def _exit_application(self):
         exit_application("Exiting Application from tray...")

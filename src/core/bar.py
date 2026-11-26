@@ -1,4 +1,5 @@
 import logging
+import weakref
 from typing import TYPE_CHECKING, override
 
 from PyQt6.QtCore import QEvent, QObject, QRect, Qt, QTimer, pyqtSignal
@@ -16,8 +17,10 @@ from core.bar_helper import (
     OsThemeManager,
 )
 from core.bar_style import AdaptiveBarFrame, BarFrame
+from core.config_writer import save_bar_widgets
 from core.events.service import EventService
-from core.utils.utilities import is_valid_percentage_str, percent_to_float
+from core.utils.qobject import is_valid_qobject
+from core.utils.utilities import is_valid_percentage_str, percent_to_float, refresh_widget_style
 from core.utils.win32 import app_bar
 from core.utils.win32.backdrop import enable_blur
 from core.utils.win32.bindings.user32 import MonitorFromWindow
@@ -25,7 +28,13 @@ from core.validation.bar import BarConfig
 from settings import APP_BAR_TITLE
 
 if TYPE_CHECKING:
+    from core.bar_arrange import BarArrangeManager
     from core.widgets.base import BaseWidget
+
+ZONES = ("left", "center", "right")
+
+# Every live bar, so a widget moved on one screen can be replayed on the bars of the same name
+_BARS: weakref.WeakSet[Bar] = weakref.WeakSet()
 
 
 class Bar(QWidget):
@@ -68,6 +77,10 @@ class Bar(QWidget):
         self._animation_manager = None
         self._auto_width_manager = None
         self._cli_manager = None
+        self.arranging = False
+        self._arrange_manager: BarArrangeManager | None = None
+        self._zone_layouts: dict[str, QHBoxLayout] = {}
+        self._zone_containers: dict[str, QFrame] = {}
         self.target_screen = bar_screen
 
         self.screen_name = self.target_screen.name()
@@ -151,10 +164,101 @@ class Bar(QWidget):
             )
 
         self.show()
+        _BARS.add(self)
 
     @property
     def bar_id(self) -> str:
         return self._bar_id
+
+    @property
+    def bar_name(self) -> str:
+        return self._bar_name
+
+    @property
+    def zone_containers(self) -> dict[str, QFrame]:
+        return self._zone_containers
+
+    def zone_widgets(self, zone: str) -> list[BaseWidget]:
+        return list(self._widgets.get(zone, []))
+
+    def set_arranging(self, enabled: bool) -> None:
+        """Turn the drag-to-rearrange mode on or off."""
+        if enabled == self.arranging:
+            return
+        if enabled:
+            from core.bar_arrange import BarArrangeManager
+
+            self._arrange_manager = BarArrangeManager(self)
+            self._arrange_manager.start()
+        elif self._arrange_manager is not None:
+            manager, self._arrange_manager = self._arrange_manager, None
+            manager.stop()
+            manager.deleteLater()
+            if self._is_auto_width and self._auto_width_manager is not None:
+                QTimer.singleShot(0, self._auto_width_manager.sync)
+
+    def _zone_insert_position(self, zone: str, index: int) -> int:
+        """The layout slot for list position ``index`` of a zone, keeping clear of its stretch spacers."""
+        layout = self._zone_layouts[zone]
+        items = self._widgets.get(zone, [])
+        if index < len(items):
+            return layout.indexOf(items[index])
+        if items:
+            return layout.indexOf(items[-1]) + 1
+        zone_config = self.config.layouts.model_dump()[zone]
+        leading_stretch = zone_config["stretch"] and zone_config["alignment"] in ("right", "center")
+        return 1 if leading_stretch else 0
+
+    def move_widget_at(self, src_zone: str, src_index: int, dst_zone: str, dst_index: int) -> bool:
+        """Move one widget between or within zones; ``dst_index`` counts the list with the widget taken out."""
+        source = self._widgets.get(src_zone, [])
+        if src_zone not in self._zone_layouts or dst_zone not in self._zone_layouts:
+            return False
+        if not 0 <= src_index < len(source):
+            return False
+
+        widget = source.pop(src_index)
+        self._zone_layouts[src_zone].removeWidget(widget)
+        target = self._widgets.setdefault(dst_zone, [])
+        dst_index = max(0, min(dst_index, len(target)))
+        self._zone_layouts[dst_zone].insertWidget(self._zone_insert_position(dst_zone, dst_index), widget, 0)
+        target.insert(dst_index, widget)
+
+        widget.parent_layout_type = dst_zone
+        propagate = getattr(widget, "_propagate_bar_context", None)
+        if callable(propagate):
+            propagate()
+        self._widget_config_map = {zone: [w.widget_name or "" for w in self._widgets.get(zone, [])] for zone in ZONES}
+        refresh_widget_style(widget, *widget.findChildren(QWidget))
+        return True
+
+    def commit_move(self, src_zone: str, src_index: int, dst_zone: str, dst_index: int) -> None:
+        """Move a widget, repeat the move on the same bar of the other screens, then save the new order."""
+        if not self.move_widget_at(src_zone, src_index, dst_zone, dst_index):
+            return
+        for other in list(_BARS):
+            if other is not self and other.bar_name == self._bar_name and is_valid_qobject(other):
+                other.move_widget_at(src_zone, src_index, dst_zone, dst_index)
+        self._save_widget_order()
+
+    def _save_widget_order(self) -> None:
+        order: dict[str, list[str]] = {}
+        for zone in ZONES:
+            names = [w.widget_name for w in self._widgets.get(zone, [])]
+            if any(name is None for name in names):
+                return
+            order[zone] = [name for name in names if name is not None]
+        configured = self.config.widgets
+        if sum(len(names) for names in order.values()) != len(configured.left + configured.center + configured.right):
+            logging.warning(
+                "Bar '%s' has widgets that failed to build, so the new order was not saved to the config.",
+                self._bar_name,
+            )
+            return
+        if save_bar_widgets(self._bar_name, order):
+            self.config.widgets.left = list(order["left"])
+            self.config.widgets.center = list(order["center"])
+            self.config.widgets.right = list(order["right"])
 
     def on_geometry_changed(self, geo: QRect) -> None:
         logging.info(
@@ -289,6 +393,8 @@ class Bar(QWidget):
 
             layout_container.setLayout(layout)
             bar_layout.addWidget(layout_container, 0, column_num)
+            self._zone_layouts[layout_type] = layout
+            self._zone_containers[layout_type] = layout_container
 
         self.bar_frame.setLayout(bar_layout)
 
@@ -313,6 +419,8 @@ class Bar(QWidget):
 
     @override
     def closeEvent(self, a0: QCloseEvent | None) -> None:
+        _BARS.discard(self)
+        self.set_arranging(False)
         if self._hide_on_fullscreen and self.app_bar_manager:
             AppBarManager().unregister_bar(int(self.winId()))
 
@@ -371,15 +479,16 @@ class Bar(QWidget):
             a0.ignore()
             return
 
-        widget_at_pos = self.childAt(a0.pos())
-        # If the click is on a widget, ignore the context menu
-        if widget_at_pos and widget_at_pos != self.bar_frame and widget_at_pos != self:
-            parent_widget = widget_at_pos
-            while parent_widget and parent_widget != self:
-                if hasattr(parent_widget, "parent_layout_type"):
-                    a0.ignore()
-                    return
-                parent_widget = parent_widget.parent()
+        if not self.arranging:
+            widget_at_pos = self.childAt(a0.pos())
+            # If the click is on a widget, ignore the context menu
+            if widget_at_pos and widget_at_pos != self.bar_frame and widget_at_pos != self:
+                parent_widget = widget_at_pos
+                while parent_widget and parent_widget != self:
+                    if hasattr(parent_widget, "parent_layout_type"):
+                        a0.ignore()
+                        return
+                    parent_widget = parent_widget.parent()
 
         BarContextMenu(
             parent=self,

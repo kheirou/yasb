@@ -10,6 +10,7 @@ from watchdog.observers.api import BaseObserver
 
 from core.bar_manager import BarManager
 from core.config import get_config_dir, get_config_path, get_stylesheet_path
+from core.config_writer import consume_expected_hash
 from core.utils.css_processor import CSSProcessor
 from settings import DEFAULT_CONFIG_FILENAME, DEFAULT_STYLES_FILENAME
 
@@ -90,6 +91,9 @@ class FileModifiedEventHandler(PatternMatchingEventHandler):
             new_hash = self._file_hash(src_path)
             if new_hash and new_hash != self._last_config_hash:
                 self._last_config_hash = new_hash
+                if consume_expected_hash(new_hash):
+                    logging.debug("Config file modified by YASB arrange save; skipping reload.")
+                    return
                 self.bar_manager.config_modified.emit()
                 logging.debug("Config file modified: %s", event.src_path)
         elif normalized_path in self._imported_stylesheets and self.bar_manager.config.watch_stylesheet:

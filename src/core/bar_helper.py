@@ -349,6 +349,8 @@ class AutoHideManager(QObject):
 
     def _should_stay_visible(self):
         """Check if bar should stay visible because a child popup/menu is open."""
+        if self.bar_widget.arranging:
+            return True
         # Qt::Popup windows (QMenu, PopupWidget)
         if QApplication.activePopupWidget():
             return True
@@ -851,6 +853,11 @@ class BarContextMenu:
         )
         self._populate_widgets_menu(widgets_menu)
 
+        # Arrange widgets toggle
+        arrange_label = "Done Arranging" if self.parent.arranging else "Arrange Widgets"
+        arrange_action = _add_action(self._menu, arrange_label)
+        arrange_action.triggered.connect(self._toggle_arrange)
+
         self._menu.addSeparator()
 
         # System actions
@@ -998,6 +1005,12 @@ class BarContextMenu:
             except ValueError:
                 continue
         return str(widget)
+
+    def _toggle_arrange(self):
+        try:
+            self.parent.set_arranging(not self.parent.arranging)
+        except Exception as e:
+            logging.error("Failed to toggle arrange mode: %s", e)
 
     def _open_task_manager(self):
         try:
