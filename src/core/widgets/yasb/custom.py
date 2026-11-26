@@ -114,6 +114,8 @@ class CustomWidget(BaseWidget):
         label_parts = re.split("(<span.*?>.*?</span>)", active_label_content)
         widget_index = 0
         part = ""
+        has_text = False
+        has_non_icon_part = False
         try:
             for part in label_parts:
                 part = part.strip()
@@ -122,17 +124,17 @@ class CustomWidget(BaseWidget):
                         icon = re.sub(r"<span.*?>|</span>", "", part).strip()
                         active_widgets[widget_index].setText(icon)
                     else:
-                        active_widgets[widget_index].setText(self._truncate_label(part.format(data=self._exec_data)))
-                    if self.config.exec_options.hide_empty:
-                        if self._exec_data:
-                            self.setVisible(True)
-                            # active_widgets[widget_index].show()
-                        else:
-                            self.setVisible(False)
-                            # active_widgets[widget_index].hide()
+                        has_non_icon_part = True
+                        rendered = self._truncate_label(part.format(data=self._exec_data))
+                        active_widgets[widget_index].setText(rendered)
+                        if rendered.strip():
+                            has_text = True
                     widget_index += 1
         except Exception:
             active_widgets[widget_index].setText(self._truncate_label(part))
+
+        if self.config.exec_options.hide_empty:
+            self.setVisible(bool(self._exec_data) and (has_text or not has_non_icon_part))
 
         # Update tooltip if enabled
         self._update_tooltip()

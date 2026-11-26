@@ -120,6 +120,21 @@ def test_hide_empty_hides_the_widget_until_there_is_output(make_widget: MakeWidg
     assert _texts(widget._widgets) == ["back"]
 
 
+def test_hide_empty_hides_when_json_renders_empty_label(make_widget: MakeWidget):
+    widget = make_widget(
+        label="{data[label]}",
+        exec_options={"run_cmd": 'echo {"label":""}', "return_format": "json", "hide_empty": True},
+    )
+    assert widget.isHidden(), "an empty JSON label left the widget on the bar"
+
+    widget._handle_exec_data({"label": "PR 2"})
+    assert not widget.isHidden()
+    assert _texts(widget._widgets) == ["PR 2"]
+
+    widget._handle_exec_data({"label": ""})
+    assert widget.isHidden()
+
+
 def test_the_alt_label_swaps_in_on_toggle(make_widget: MakeWidget):
     widget = make_widget(
         label="{data}",
