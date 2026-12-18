@@ -4,8 +4,19 @@ from ctypes import sizeof
 from PyQt6.QtGui import QScreen
 
 from core.utils.win32.bindings.shell32 import SHAppBarMessage
-from core.utils.win32.bindings.user32 import GetWindowLongPtr, SetWindowLongPtr
-from core.utils.win32.constants import GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOPMOST
+from core.utils.win32.bindings.user32 import GetWindowLongPtr, SetWindowLongPtr, SetWindowPos
+from core.utils.win32.constants import (
+    GWL_EXSTYLE,
+    GWL_STYLE,
+    HWND_TOPMOST,
+    SWP_NOACTIVATE,
+    SWP_NOMOVE,
+    SWP_NOSIZE,
+    WS_EX_NOACTIVATE,
+    WS_EX_TOPMOST,
+    WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX,
+)
 from core.utils.win32.structs import APPBARDATA
 
 # Custom callback message for AppBar notifications (WM_USER + 100)
@@ -87,11 +98,18 @@ class Win32AppBar:
         self.app_bar_data.hWnd = hwnd
         self.register_new()
 
+        current_style = GetWindowLongPtr(hwnd, GWL_STYLE)
+        updated_style = current_style & ~(WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
+        if updated_style != current_style:
+            SetWindowLongPtr(hwnd, GWL_STYLE, updated_style)
+
         current_ex_style = GetWindowLongPtr(hwnd, GWL_EXSTYLE)
         updated_ex_style = current_ex_style | WS_EX_NOACTIVATE
         if always_on_top:
             updated_ex_style |= WS_EX_TOPMOST
         SetWindowLongPtr(hwnd, GWL_EXSTYLE, updated_ex_style)
+        if always_on_top:
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 
         self.position_bar(app_bar_height, screen, scale_screen, bar_name)
         # Only reserve screen space if requested windows_app_bar: true

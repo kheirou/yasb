@@ -267,6 +267,7 @@ class Bar(QWidget):
             self.target_screen.name(),
         )
         self.position_bar()
+        self.monitor_hwnd = MonitorFromWindow(int(self.winId()))
         # Re-register AppBar when screen config changes (resolution/monitor added/removed)
         self.update_app_bar()
 
@@ -421,7 +422,7 @@ class Bar(QWidget):
     def closeEvent(self, a0: QCloseEvent | None) -> None:
         _BARS.discard(self)
         self.set_arranging(False)
-        if self._hide_on_fullscreen and self.app_bar_manager:
+        if (self._hide_on_fullscreen or self.window_flags["windows_app_bar"]) and self.app_bar_manager:
             AppBarManager().unregister_bar(int(self.winId()))
 
         if self._maximized_watcher:

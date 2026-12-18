@@ -1,4 +1,5 @@
 import ctypes
+import ctypes.wintypes
 import logging
 import os
 import winreg
@@ -35,22 +36,54 @@ from core.utils.controller import exit_application, reload_application
 from core.utils.shell_utils import shell_open
 from core.utils.utilities import refresh_widget_style
 from core.utils.win32.app_bar import APPBAR_CALLBACK_MESSAGE, AppBarNotify
+from core.utils.win32.bindings.dwmapi import DwmGetWindowAttribute
 from core.utils.win32.bindings.user32 import (
+    FindWindowEx,
     GetClassName,
     GetForegroundWindow,
+    GetMonitorInfo,
+    GetWindowLongPtr,
+    GetWindowRect,
     GetWindowText,
+    IsIconic,
     IsWindowVisible,
     KillTimer,
     MonitorFromWindow,
     RegisterWindowMessage,
     SetTimer,
     SetWindowPos,
+    SetWinEventHook,
+    UnhookWinEvent,
+    enum_windows,
     get_window_thread_process_id,
     user32,
 )
-from core.utils.win32.constants import HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE
+from core.utils.win32.constants import (
+    DWMWA_CLOAKED,
+    EVENT_OBJECT_CLOAKED,
+    EVENT_OBJECT_UNCLOAKED,
+    EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART,
+    GWL_EXSTYLE,
+    GWL_STYLE,
+    HWND_BOTTOM,
+    HWND_NOTOPMOST,
+    HWND_TOPMOST,
+    SWP_NOACTIVATE,
+    SWP_NOMOVE,
+    SWP_NOSIZE,
+    WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS,
+    WS_CAPTION,
+    WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT,
+    WS_THICKFRAME,
+)
 from core.utils.win32.registry_keys import PERSONALIZE_KEY
-from core.utils.win32.structs import MSG, WNDENUMPROC
+from core.utils.win32.structs import MSG, WINEVENTPROC, WNDENUMPROC
 from core.utils.win32.utils import apply_qmenu_style
 
 if TYPE_CHECKING:
@@ -494,6 +527,11 @@ class AppBarManager(QAbstractNativeEventFilter):
     _swp_flags: int
     _ready: bool
     _reregister_pending: bool
+    _win_event_hooks: list[int]
+    _win_event_callback: Any
+    _sync_timer: QTimer | None
+    _sync_delay_ms: int
+    _quit_connected: bool
 
     # Default window classes to exclude from fullscreen detection
     EXCLUDED_WINDOW_CLASSES = {
@@ -517,6 +555,11 @@ class AppBarManager(QAbstractNativeEventFilter):
             instance._swp_flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
             instance._ready = False  # Enabled after first bar registers
             instance._reregister_pending = False  # Coalesces multiple WM_TASKBARCREATED into one
+            instance._win_event_hooks = []
+            instance._win_event_callback = None
+            instance._sync_timer = None
+            instance._sync_delay_ms = 30
+            instance._quit_connected = False
             cls._instance = instance
         return cls._instance
 
@@ -532,6 +575,61 @@ class AppBarManager(QAbstractNativeEventFilter):
             if app:
                 app.installNativeEventFilter(self)
                 AppBarManager._installed = True
+                if not self._quit_connected:
+                    app.aboutToQuit.connect(self._uninstall_fullscreen_hooks)
+                    self._quit_connected = True
+
+    def _has_fullscreen_bars(self) -> bool:
+        return any(getattr(bw, "_hide_on_fullscreen", False) for bw in self._bars.values())
+
+    def _ensure_fullscreen_hooks(self) -> None:
+        """Install WinEvent hooks to resync fullscreen Z-order across virtual desktop switches and Win+D."""
+        if self._win_event_hooks or not self._has_fullscreen_bars():
+            return
+
+        if self._sync_timer is None:
+            self._sync_timer = QTimer()
+            self._sync_timer.setSingleShot(True)
+            self._sync_timer.timeout.connect(self._sync_fullscreen_state)
+
+        def win_event_callback(
+            _hook: int | None,
+            _event: int,
+            _hwnd: int | None,
+            id_object: int,
+            id_child: int,
+            _event_thread: int,
+            _event_time: int,
+        ) -> None:
+            if id_object == 0 and id_child == 0:
+                self._schedule_fullscreen_sync()
+
+        self._win_event_callback = WINEVENTPROC(win_event_callback)
+        flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+        ranges = (
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+        )
+        for event_min, event_max in ranges:
+            hook = SetWinEventHook(event_min, event_max, 0, self._win_event_callback, 0, 0, flags)
+            if hook:
+                self._win_event_hooks.append(hook)
+
+    def _uninstall_fullscreen_hooks(self) -> None:
+        if self._sync_timer is not None:
+            self._sync_timer.stop()
+        for hook in self._win_event_hooks:
+            try:
+                UnhookWinEvent(hook)
+            except Exception:
+                pass
+        self._win_event_hooks.clear()
+        self._win_event_callback = None
+
+    def _schedule_fullscreen_sync(self) -> None:
+        if self._sync_timer is not None and self._has_fullscreen_bars():
+            self._sync_timer.start(self._sync_delay_ms)
 
     def register_bar(self, hwnd: int, bar_widget: Bar):
         """Register a bar to receive fullscreen notifications"""
@@ -539,11 +637,16 @@ class AppBarManager(QAbstractNativeEventFilter):
         self._bars[hwnd] = bar_widget
         self._bar_intended_state[hwnd] = True  # Initially visible
         self._ready = True
+        if getattr(bar_widget, "_hide_on_fullscreen", False):
+            self._ensure_fullscreen_hooks()
+            self._schedule_fullscreen_sync()
 
     def unregister_bar(self, hwnd: int):
         """Unregister a bar from receiving fullscreen notifications"""
         self._bars.pop(hwnd, None)
         self._bar_intended_state.pop(hwnd, None)
+        if not self._has_fullscreen_bars():
+            self._uninstall_fullscreen_hooks()
 
     def suppress(self):
         """Temporarily suppress WM_TASKBARCREATED handling.
@@ -625,6 +728,101 @@ class AppBarManager(QAbstractNativeEventFilter):
             SystrayAppBarHelper.execute_without_systray_interference(reregister)
         else:
             reregister()
+        self._sync_fullscreen_state()
+
+    @staticmethod
+    def _is_window_cloaked(hwnd: int) -> bool:
+        cloaked = ctypes.c_int(0)
+        if DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0:
+            return cloaked.value != 0
+        return False
+
+    @staticmethod
+    def _is_desktop_shell_window(hwnd: int, window_class: str) -> bool:
+        if window_class == "Progman":
+            return True
+        if window_class == "WorkerW":
+            return bool(FindWindowEx(hwnd, 0, "SHELLDLL_DefView", None))
+        return False
+
+    def _is_excluded_window(self, hwnd: int, window_class: str | None = None) -> bool:
+        _, pid = get_window_thread_process_id(hwnd)
+        if pid == os.getpid():
+            return True
+        cls = GetClassName(hwnd) or "" if window_class is None else window_class
+        return cls in self.EXCLUDED_WINDOW_CLASSES or cls.endswith(self.EXCLUDED_WINDOW_CLASS_SUFFIXES)
+
+    def _is_fullscreen_candidate(self, hwnd: int, monitor_rect: Any) -> bool:
+        if IsIconic(hwnd) or self._is_window_cloaked(hwnd):
+            return False
+        ex_style = GetWindowLongPtr(hwnd, GWL_EXSTYLE)
+        if ex_style & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE):
+            return False
+        style = GetWindowLongPtr(hwnd, GWL_STYLE)
+        if (style & WS_CAPTION) == WS_CAPTION and (style & WS_THICKFRAME) == WS_THICKFRAME:
+            return False
+        rect = ctypes.wintypes.RECT()
+        if not GetWindowRect(hwnd, ctypes.byref(rect)):
+            return False
+        return (
+            rect.left <= monitor_rect.left
+            and rect.top <= monitor_rect.top
+            and rect.right >= monitor_rect.right
+            and rect.bottom >= monitor_rect.bottom
+        )
+
+    def _has_fullscreen_window_on_monitor(self, monitor_hwnd: int) -> bool:
+        """Return True if an uncloaked, non-excluded fullscreen window covers monitor_hwnd above the desktop."""
+        if not monitor_hwnd:
+            return False
+        monitor_info = GetMonitorInfo(monitor_hwnd)
+        if monitor_info is None:
+            return False
+        monitor_rect = monitor_info.rcMonitor
+
+        for hwnd in enum_windows():
+            try:
+                if not IsWindowVisible(hwnd):
+                    continue
+                window_class = GetClassName(hwnd) or ""
+                # EnumWindows walks top-to-bottom in Z-order; anything below the visible
+                # desktop shell window is hidden behind Show Desktop (Win+D).
+                if self._is_desktop_shell_window(hwnd, window_class):
+                    return False
+                if self._is_excluded_window(hwnd, window_class):
+                    continue
+                if self._is_fullscreen_candidate(hwnd, monitor_rect):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _apply_fullscreen_state(self, hwnd: int, should_hide: bool) -> None:
+        intended_visible = self._bar_intended_state.get(hwnd, True)
+        if should_hide:
+            if intended_visible:
+                SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, self._swp_flags)
+                self._bar_intended_state[hwnd] = False
+        else:
+            is_topmost = bool(GetWindowLongPtr(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
+            if not intended_visible or not is_topmost:
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, self._swp_flags)
+                self._bar_intended_state[hwnd] = True
+
+    def _sync_fullscreen_state(self) -> None:
+        """Re-evaluate fullscreen state for all hide_on_fullscreen bars on their monitors."""
+        monitor_cache: dict[int, bool] = {}
+        for hwnd, bar_widget in list(self._bars.items()):
+            if not getattr(bar_widget, "_hide_on_fullscreen", False):
+                continue
+            monitor_hwnd = MonitorFromWindow(hwnd) or getattr(bar_widget, "monitor_hwnd", None)
+            if not monitor_hwnd:
+                continue
+            has_fullscreen = monitor_cache.get(monitor_hwnd)
+            if has_fullscreen is None:
+                has_fullscreen = self._has_fullscreen_window_on_monitor(monitor_hwnd)
+                monitor_cache[monitor_hwnd] = has_fullscreen
+            self._apply_fullscreen_state(hwnd, has_fullscreen)
 
     def _is_foreground_excluded(self) -> bool:
         """Check if the foreground window should be excluded from fullscreen detection."""
@@ -632,15 +830,7 @@ class AppBarManager(QAbstractNativeEventFilter):
             hwnd = GetForegroundWindow()
             if not hwnd:
                 return False
-            # Exclude our own process windows , overlays, modal dialogs and etc.
-            _, pid = get_window_thread_process_id(hwnd)
-            if pid == os.getpid():
-                return True
-            window_class = GetClassName(hwnd) or ""
-            if window_class in self.EXCLUDED_WINDOW_CLASSES or window_class.endswith(
-                self.EXCLUDED_WINDOW_CLASS_SUFFIXES
-            ):
-                return True
+            return self._is_excluded_window(hwnd)
         except Exception:
             pass
         return False
@@ -651,26 +841,25 @@ class AppBarManager(QAbstractNativeEventFilter):
         if not bar_widget:
             return
 
-        # Check if the fullscreen app's window should be excluded
+        # We only need to process if hide_on_fullscreen is enabled
+        if not getattr(bar_widget, "_hide_on_fullscreen", False):
+            return
+
+        monitor_hwnd = MonitorFromWindow(hwnd) or getattr(bar_widget, "monitor_hwnd", None)
+
         if is_fullscreen_opening:
             if self._is_foreground_excluded():
                 return
-
-        intended_visible = self._bar_intended_state.get(hwnd, True)
-        should_hide_bar = getattr(bar_widget, "_hide_on_fullscreen", False)
-
-        # We only need to process if hide_on_fullscreen is enabled
-        if not should_hide_bar:
-            return
-
-        if is_fullscreen_opening:
-            if intended_visible:
-                SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, self._swp_flags)
-                self._bar_intended_state[hwnd] = False
+            if monitor_hwnd and not self._has_fullscreen_window_on_monitor(monitor_hwnd):
+                # Fullscreen window may belong to another virtual desktop/monitor or still be resizing.
+                self._schedule_fullscreen_sync()
+                return
+            self._apply_fullscreen_state(hwnd, True)
         else:
-            if not intended_visible:
-                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, self._swp_flags)
-                self._bar_intended_state[hwnd] = True
+            if monitor_hwnd and self._has_fullscreen_window_on_monitor(monitor_hwnd):
+                self._schedule_fullscreen_sync()
+                return
+            self._apply_fullscreen_state(hwnd, False)
 
 
 class MaximizedWindowWatcher(QObject):
